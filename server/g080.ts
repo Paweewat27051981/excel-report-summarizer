@@ -10,6 +10,7 @@
  * เพราะเป็น HTTP + ข้ามโดเมน และรหัสผ่านต้องไม่หลุดไปถึงหน้าเว็บ
  */
 import * as XLSX from 'xlsx';
+import { splitCancelled, type CancelSummary } from './saha.js';
 
 /** ไฟล์ที่มีแต่หัวตาราง (วันที่ไม่มีงานเบิก) ≈ 5.6KB */
 const EMPTY_XLS_MAX = 6000;
@@ -29,7 +30,7 @@ const CP1252_HIGH: Record<number, number> = {
   0x2122: 0x99, 0x0161: 0x9a, 0x203a: 0x9b, 0x0153: 0x9c, 0x017e: 0x9e, 0x0178: 0x9f,
 };
 const toByte = (ch: string) => { const k = ch.charCodeAt(0); return k <= 0xff ? k : (CP1252_HIGH[k] ?? 0x3f); };
-const cp874 = (v: unknown): unknown =>
+export const cp874 = (v: unknown): unknown =>
   typeof v === 'string' ? td.decode(Uint8Array.from(v, toByte)) : v;
 
 export type G080Config = { baseUrl: string; user: string; pass: string };
@@ -44,13 +45,17 @@ export type G080Result = {
   totalQty: number;
   fromIso: string;
   toIso: string;
+  /** บิลที่สหพัฒน์ยกเลิก (เลขที่ชุด = CANCEL) ที่ตัดออกแล้ว — rows/totalRows/totalQty ไม่รวมแถวเหล่านี้ */
+  cancelled: CancelSummary;
+  /** ชื่อสาขาซีพี แอ็กซ์ตร้าที่ยังไม่รู้จังหวัด (ใช้กับลำพูน · G080 = ว่างเสมอ) */
+  unknownAxtra: string[];
 };
 
-const isIso = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s);
+export const isIso = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s);
 /** yyyy-mm-dd → dd/MM/yyyy (G080 ใช้ ค.ศ.) */
-const toDdmmyyyy = (iso: string) => { const [y, m, d] = iso.split('-'); return `${d}/${m}/${y}`; };
+export const toDdmmyyyy = (iso: string) => { const [y, m, d] = iso.split('-'); return `${d}/${m}/${y}`; };
 
-function dateRange(fromIso: string, toIso: string): string[] {
+export function dateRange(fromIso: string, toIso: string): string[] {
   if (!isIso(fromIso) || !isIso(toIso)) throw new Error('รูปแบบวันที่ไม่ถูกต้อง (ต้องเป็น YYYY-MM-DD)');
   const d = new Date(fromIso + 'T00:00:00Z');
   const end = new Date(toIso + 'T00:00:00Z');
@@ -110,6 +115,7 @@ export async function fetchG080Range(cfg: G080Config, fromIso: string, toIso: st
   let header: string[] | null = null;
   const rows: unknown[][] = [];
   const summary: G080DaySummary[] = [];
+  const cancelled: CancelSummary = { bills: [], rows: 0, qty: 0 };
 
   for (const iso of days) {
     let buf: Buffer | null;
@@ -145,11 +151,20 @@ export async function fetchG080Range(cfg: G080Config, fromIso: string, toIso: st
     // ไฟล์ใหญ่กว่าไฟล์เปล่าแต่อ่านแถวไม่ได้เลย = รูปแบบเปลี่ยน → หยุด ห้ามนับเป็น 0 เงียบๆ (Gemini P2)
     if (n === 0) throw new Error(`ไฟล์วันเบิก ${iso} มีข้อมูลแต่อ่านแถวสินค้าไม่ได้ — ระบบ G080 อาจเปลี่ยนรูปแบบ`);
     // ยอดหีบที่อ่านได้ต้องเท่ากับ "ยอดรวม" ที่ G080 พิมพ์ท้ายไฟล์ — ไม่เท่า = มีแถวหลุด
-    if (fileTotal !== null && Math.abs(fileTotal - qty) > 0.001) {
+    // ไม่มีบรรทัด "ยอดรวม" = ไฟล์อาจถูกตัดกลางทาง ห้ามถือว่าครบ (Codex P2 22 ธ.ค.69 · ข้อมูลจริง 30 วันมีบรรทัดนี้ทุกวัน)
+    if (fileTotal === null) throw new Error(`ไฟล์วันเบิก ${iso} ไม่มีบรรทัด "ยอดรวม" ท้ายไฟล์ — ข้อมูลอาจมาไม่ครบ ยกเลิกทั้งช่วง`);
+    if (Math.abs(fileTotal - qty) > 0.001) {
       throw new Error(`วันเบิก ${iso} อ่านได้ ${qty} หีบ แต่ G080 แจ้งยอดรวม ${fileTotal} หีบ — ข้อมูลไม่ครบ ยกเลิกทั้งช่วง`);
     }
-    rows.push(...dayRows);
-    summary.push({ date: iso, rows: n, qty, empty: false });
+    // ตัดบิลที่สหพัฒน์ยกเลิก (เลขที่ชุด = CANCEL) — ทำ "หลัง" เทียบยอดรวมท้ายไฟล์ เพราะยอดรวมของ G080 นับบิลยกเลิกด้วย
+    //   (ข้อมูลจริงวันเบิก 19 ธ.ค.69: 13 แถว 7 บิล E509957…E510048 ติดมาในไฟล์)
+    const cut = splitCancelled(dayRows, 0, PCODE_COL - 1, QTY_COL);
+    cancelled.rows += cut.cancelled.rows;
+    cancelled.qty += cut.cancelled.qty;
+    for (const b of cut.cancelled.bills) if (!cancelled.bills.includes(b)) cancelled.bills.push(b);
+    const liveQty = qty - cut.cancelled.qty;
+    rows.push(...cut.live);
+    summary.push({ date: iso, rows: cut.live.length, qty: liveQty, empty: cut.live.length === 0 });
   }
 
   return {
@@ -160,5 +175,7 @@ export async function fetchG080Range(cfg: G080Config, fromIso: string, toIso: st
     totalQty: summary.reduce((a, d) => a + d.qty, 0),
     fromIso,
     toIso,
+    cancelled,
+    unknownAxtra: [],
   };
 }

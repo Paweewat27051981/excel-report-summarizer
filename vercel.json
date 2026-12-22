@@ -1,6 +1,7 @@
 {
   "regions": ["sin1"],
   "functions": {
-    "api/g080/requisition.ts": { "maxDuration": 60 }
+    "api/g080/requisition.ts": { "maxDuration": 60 },
+    "api/lamphun/requisition.ts": { "maxDuration": 60 }
   }
 }

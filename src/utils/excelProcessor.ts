@@ -6,6 +6,7 @@
 import * as XLSX from 'xlsx';
 import ExcelJS from 'exceljs';
 import { RawRecord, ColumnMapping } from '../types';
+import { G080_HEADER, isLamphunHeader, lamphunRowToG080, parseCartons, splitCancelled, type CancelSummary } from '../../server/saha';
 
 /**
  * Converts a column letter (e.g. "A", "C", "AA") to a 0-based index.
@@ -58,7 +59,16 @@ export async function parseUploadedExcel(
   file: File,
   mapping: ColumnMapping,
   availableProvincesSet: Set<string>
-): Promise<{ records: RawRecord[]; allProvinces: string[] }> {
+): Promise<{
+  records: RawRecord[];
+  allProvinces: string[];
+  /** บิลที่สหพัฒน์ยกเลิก (เลขที่ชุด = CANCEL) ที่ตัดออกแล้ว */
+  cancelled: CancelSummary;
+  /** true = ไฟล์ลำพูน (จัดคอลัมน์เป็นผัง G080 ให้แล้ว) */
+  isLamphun: boolean;
+  /** ซีพี แอ็กซ์ตร้าลำพูนสาขาที่ยังไม่รู้จังหวัด */
+  unknownAxtra: string[];
+}> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = (e) => {
@@ -70,7 +80,59 @@ export async function parseUploadedExcel(
         const worksheet = workbook.Sheets[firstSheetName];
 
         // Read options: convert sheet to 2D array of rows
-        const rawRows = XLSX.utils.sheet_to_json<any[]>(worksheet, { header: 1 });
+        let rawRows = XLSX.utils.sheet_to_json<any[]>(worksheet, { header: 1 });
+
+        // ไฟล์สหพัฒน์: หาแถวหัวตาราง (แถวที่มี "รหัสสินค้า") ใน 8 แถวแรก
+        const fixCell = (c: unknown) => (typeof c === 'string' ? fixThaiText(c) : c);
+        const hr = rawRows.slice(0, 8).findIndex(r => Array.isArray(r) && r.some(c => String(fixCell(c) ?? '').trim() === 'รหัสสินค้า'));
+        let header: string[] = hr >= 0 ? Array.from(rawRows[hr], c => String(fixCell(c) ?? '').trim()) : [];
+        // ไฟล์ลำพูน (ไม่มีคอลัมน์ PO.) → จัดเป็นผัง G080 ก่อน Column Mapping เดิม (F/C/I/J/K/L/Q) จะอ่านถูกช่อง
+        const isLamphun = hr >= 0 && isLamphunHeader(header);
+        const unknownAxtra = new Set<string>();
+        if (isLamphun) {
+          const iBill = header.indexOf('เลขที่บิล'), iCode = header.indexOf('รหัสสินค้า'), iQty = header.indexOf('จำนวน(หีบ)');
+          const body: any[][] = [];
+          let fileTotal: number | null = null, cartons = 0;
+          for (const raw of rawRows.slice(hr + 1)) {
+            if (!Array.isArray(raw)) continue;
+            const r = Array.from(raw, fixCell);
+            if (r.some(c => String(c ?? '').trim() === 'ยอดรวม')) {   // บรรทัดยอดรวมท้ายไฟล์ — ใช้ตรวจว่าอ่านครบ
+              const t = String(r[iQty] ?? '').trim();
+              // วันว่างจริงเขียนแค่ "หีบ" = 0 · ช่องว่างเปล่า = อ่านไม่ได้ (NaN → แจ้งด้านล่าง) (Codex P2 รอบ 2)
+              fileTotal = t === 'หีบ' ? 0 : t === '' ? NaN : parseCartons(t);
+              continue;
+            }
+            // แถวข้อมูล = มีเลขบิล หรือมีรหัสสินค้า (กันแถวที่เลขบิลว่างเพราะ merge เซลล์หลุดเงียบ)
+            if (!String(r[iBill] ?? '').trim() && !String(r[iCode] ?? '').trim()) continue;
+            const q = parseCartons(r[iQty]);
+            r[iQty] = Number.isFinite(q) ? q : 0;
+            cartons += r[iQty] as number;
+            const m = lamphunRowToG080(header, r);
+            if (m.unknownAxtra) unknownAxtra.add(m.unknownAxtra);
+            body.push(m.row as any[]);
+          }
+          // ยอดที่อ่านได้ต้องเท่ากับ "ยอดรวม" ท้ายไฟล์ — ไม่เท่า = มีแถวหลุด ห้ามสรุปยอดขาดเงียบๆ
+          // บรรทัดยอดรวมอ่านไม่ได้ = รูปแบบเปลี่ยน → หยุด (Codex P2) · ไม่มีบรรทัดนี้เลย = ยอมรับ (ไฟล์ที่ทีมทำเอง/ลบบรรทัดท้ายทิ้ง)
+          if (fileTotal !== null && !Number.isFinite(fileTotal)) {
+            throw new Error('ไฟล์ลำพูน: อ่านตัวเลขในบรรทัด "ยอดรวม" ไม่ได้ — รูปแบบไฟล์อาจเปลี่ยน');
+          }
+          if (fileTotal !== null && Math.abs(fileTotal - cartons) > 0.001) {
+            throw new Error(`ไฟล์ลำพูน: อ่านได้ ${cartons} หีบ แต่บรรทัด "ยอดรวม" เขียน ${fileTotal} หีบ — ไฟล์อาจถูกแก้หรือไม่ครบ`);
+          }
+          rawRows = [G080_HEADER, ...body];
+          header = G080_HEADER;
+        }
+        // บิลที่สหพัฒน์ยกเลิก: คอลัมน์ "เลขที่ชุด" = CANCEL → ตัดออกทั้งใบ (ผู้ใช้สั่ง 22 ธ.ค.69) · ไฟล์ที่ไม่มีคอลัมน์นี้ = ไม่ตัด
+        //   แถวหัวตาราง (แถว 0) ไม่ส่งเข้าไป · ซ่อมไทยก่อนเทียบเลขบิล
+        const setCol = header.indexOf('เลขที่ชุด');
+        let cancelled: CancelSummary = { bills: [], rows: 0, qty: 0 };
+        if (setCol >= 0) {
+          const cut = splitCancelled(
+            rawRows.slice(1).filter(r => Array.isArray(r) && r.length > 0).map(r => Array.from(r, fixCell) as any[]),
+            setCol, columnLetterToIndex(mapping.bill), columnLetterToIndex(mapping.qty));
+          rawRows = [rawRows[0], ...cut.live];
+          cancelled = cut.cancelled;
+        }
 
         const pIndex = columnLetterToIndex(mapping.province);
         const sIndex = columnLetterToIndex(mapping.store);
@@ -134,10 +196,16 @@ export async function parseUploadedExcel(
 
         resolve({
           records,
-          allProvinces: Array.from(provincesFound)
+          allProvinces: Array.from(provincesFound),
+          cancelled,
+          isLamphun,
+          unknownAxtra: [...unknownAxtra],
         });
-      } catch (err) {
-        reject(new Error("ไม่สามารถอ่านไฟล์ Excel สเปกนี้ได้ กรุณาตรวจสอบและอัปโหลดไฟล์ที่ถูกต้องครับ"));
+      } catch (err: any) {
+        // ข้อความของเราเอง (เช่น ยอดรวมไม่ตรง) ให้ผู้ใช้เห็นตรงๆ · error อื่นใช้ข้อความกลางเดิม
+        reject(new Error(String(err?.message || '').startsWith('ไฟล์ลำพูน')
+          ? err.message
+          : "ไม่สามารถอ่านไฟล์ Excel สเปกนี้ได้ กรุณาตรวจสอบและอัปโหลดไฟล์ที่ถูกต้องครับ"));
       }
     };
     reader.onerror = () => {

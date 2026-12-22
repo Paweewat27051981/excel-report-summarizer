@@ -25,6 +25,16 @@ import {
 
 import { RawRecord, ColumnMapping } from './types';
 import { parseUploadedExcel, generateFilteredReport, columnLetterToIndex } from './utils/excelProcessor';
+import type { CancelSummary } from '../server/saha';
+
+/** ข้อความต่อท้ายผลโหลด: บิลที่สหพัฒน์ยกเลิกที่ตัดออก + แอ็กซ์ตร้าลำพูนสาขาใหม่ (ผู้ใช้สั่ง 22 ธ.ค.69) */
+const sahaNotes = (cancelled: CancelSummary, unknownAxtra: string[]) =>
+  (cancelled.rows > 0
+    ? ` · ตัดบิลที่สหพัฒน์ยกเลิก (CANCEL) ออกแล้ว ${cancelled.bills.length.toLocaleString()} ใบ ${cancelled.rows.toLocaleString()} แถว ${cancelled.qty.toLocaleString()} หีบ: ${cancelled.bills.join(', ')}`
+    : '')
+  + (unknownAxtra.length
+    ? ` · ⚠️ ซีพี แอ็กซ์ตร้า (ลำพูน) สาขาที่ระบบยังไม่รู้จังหวัด: ${unknownAxtra.join(', ')} — แถวเหล่านี้ยังอยู่ใต้จังหวัดตามไฟล์ (กรุงเทพมหานคร) แจ้งผู้ดูแลให้เพิ่มสาขา`
+    : '');
 
 /** วันนี้ตามเวลาเครื่อง (YYYY-MM-DD) — ไม่ใช้ toISOString เพราะเป็น UTC (ช่วงเช้ามืดจะได้วันก่อนหน้า) */
 const todayIso = () => {
@@ -183,7 +193,8 @@ export default function App() {
         setSelectedProvinces(defaultSelected.length > 0 ? defaultSelected : foundProvs.slice(0, 3));
         setFeedback({
           type: 'success',
-          message: `✔️ ดึงข้อมูลเสร็จสิ้น! โหลดข้อมูลเสร็จสำเร็จ ${result.records.length} แถว (พบจังวัดทั้งหมดในระบบ: ${foundProvs.join(', ')})`
+          message: `✔️ ดึงข้อมูลเสร็จสิ้น! โหลดข้อมูลเสร็จสำเร็จ ${result.records.length} แถว${result.isLamphun ? ' (ไฟล์คลังลำพูน — จัดคอลัมน์ให้ตรงผัง G080 แล้ว)' : ''} (พบจังวัดทั้งหมดในระบบ: ${foundProvs.join(', ')})`
+            + sahaNotes(result.cancelled, result.unknownAxtra)
         });
       }
     } catch (err: any) {
@@ -198,16 +209,28 @@ export default function App() {
     }
   };
 
-  // --- ดึงงานเบิกจาก G080 (สหพัฒน์) ---
-  //   เครื่องนี้: ตัวกลางใน vite.config.ts · ออนไลน์ (Vercel): api/g080/requisition.ts (ต้องมีรหัสทีม)
+  // --- ดึงงานเบิกสหพัฒน์: G080 (ศรีราชา) + ลำพูน (G010/G101) ---
+  //   เครื่องนี้: ตัวกลางใน vite.config.ts · ออนไลน์ (Vercel): api/g080 + api/lamphun (ต้องมีรหัสทีม)
+  //   ลำพูนเพิ่ม 22 ธ.ค.69 (ผู้ใช้สั่ง ต้นแบบ = เว็บ KPI) · เลขบิล 2 คลังไม่ชนกัน → รวมเป็นชุดเดียวได้
   const [g080From, setG080From] = useState<string>(todayIso);
   const [g080To, setG080To] = useState<string>(todayIso);
+  const [useG080, setUseG080] = useState<boolean>(true);
+  const [useLamphun, setUseLamphun] = useState<boolean>(true);
   // รหัสทีม — เว็บออนไลน์เปิดสาธารณะ ต้องมีรหัสกันคนนอกดึงข้อมูลลูกค้า · จำไว้ในเครื่องนี้
   const [accessCode, setAccessCode] = useState<string>(() => localStorage.getItem('g080AccessCode') || '');
   const [needCode, setNeedCode] = useState<boolean>(false);
+  const sourceLabel = [useG080 && 'G080', useLamphun && 'ลำพูน'].filter(Boolean).join(' + ');
 
-  const pullFromG080 = async () => {
+  const pullFromSaha = async () => {
     if (isProcessing) return;
+    const sources = ([
+      useG080 && { key: 'g080', name: 'G080 (ศรีราชา)' },
+      useLamphun && { key: 'lamphun', name: 'ลำพูน' },
+    ].filter(Boolean)) as { key: string; name: string }[];
+    if (sources.length === 0) {
+      setFeedback({ type: 'error', message: '❌ กรุณาเลือกคลังอย่างน้อย 1 คลัง (G080 หรือ ลำพูน)' });
+      return;
+    }
     if (!g080From || !g080To || g080From > g080To) {
       setFeedback({ type: 'error', message: '❌ กรุณาเลือกช่วงวันเบิกให้ถูกต้อง (วันเริ่มต้องไม่เกินวันสิ้นสุด)' });
       return;
@@ -228,26 +251,41 @@ export default function App() {
     for (let d = new Date(start); d <= end; d.setUTCDate(d.getUTCDate() + 1)) days.push(d.toISOString().slice(0, 10));
     setIsProcessing(true);
     try {
-      const allRows: unknown[][] = [];
-      const allDays: { date: string; empty: boolean; qty: number }[] = [];
-      for (const [k, day] of days.entries()) {
-        setFeedback({ type: 'info', message: `กำลังดึงงานเบิกจาก G080 วันเบิก ${thaiDate(day)} (${k + 1}/${days.length}) โปรดรอสักครู่...` });
-        const res = await fetch(`/api/g080/requisition?from=${day}&to=${day}`, {
-          headers: accessCode ? { 'x-access-code': accessCode } : {},
-        });
-        const data = await res.json().catch(() => null);
-        if (res.status === 401) {
-          setNeedCode(true);
-          throw new Error('กรุณากรอก "รหัสทีม" ให้ถูกต้องก่อนดึงข้อมูล (ขอรหัสจากผู้ดูแลระบบ)');
+      const allRows: { src: string; row: unknown[] }[] = [];
+      const qtyBySrc: Record<string, number> = {};
+      const emptyBySrc: Record<string, string[]> = {};
+      const cancelled: CancelSummary = { bills: [], rows: 0, qty: 0 };
+      const unknownAxtra = new Set<string>();
+      for (const src of sources) {
+        qtyBySrc[src.key] = 0;
+        emptyBySrc[src.key] = [];
+        for (const [k, day] of days.entries()) {
+          setFeedback({ type: 'info', message: `กำลังดึงงานเบิกจาก ${src.name} วันเบิก ${thaiDate(day)} (${k + 1}/${days.length}) โปรดรอสักครู่...` });
+          const res = await fetch(`/api/${src.key}/requisition?from=${day}&to=${day}`, {
+            headers: accessCode ? { 'x-access-code': accessCode } : {},
+          });
+          const data = await res.json().catch(() => null);
+          if (res.status === 401) {
+            setNeedCode(true);
+            throw new Error('กรุณากรอก "รหัสทีม" ให้ถูกต้องก่อนดึงข้อมูล (ขอรหัสจากผู้ดูแลระบบ)');
+          }
+          // ⚠️ วันใด/คลังใดพลาด = หยุดทั้งชุด ไม่ใช้ข้อมูลครึ่งๆ กลางๆ (กันยอดหายเงียบ)
+          if (!res.ok || !data) throw new Error(`${src.name} วันเบิก ${thaiDate(day)}: ` + (data?.error || `เชื่อมต่อตัวดึงข้อมูลไม่ได้ (HTTP ${res.status})`));
+          for (const row of data.rows as unknown[][]) allRows.push({ src: src.key, row });
+          for (const d of data.days as { date: string; empty: boolean; qty: number }[]) {
+            qtyBySrc[src.key] += Number(d.qty) || 0;
+            if (d.empty) emptyBySrc[src.key].push(thaiDate(d.date));
+          }
+          const c = data.cancelled as CancelSummary | undefined;
+          if (c) {
+            cancelled.rows += c.rows; cancelled.qty += c.qty;
+            for (const b of c.bills) if (!cancelled.bills.includes(b)) cancelled.bills.push(b);
+          }
+          for (const a of (data.unknownAxtra as string[] | undefined) || []) unknownAxtra.add(a);
         }
-        // ⚠️ วันใดพลาด = หยุดทั้งช่วง ไม่ใช้ข้อมูลครึ่งๆ กลางๆ (กันยอดหายเงียบ)
-        if (!res.ok || !data) throw new Error(`วันเบิก ${thaiDate(day)}: ` + (data?.error || `เชื่อมต่อตัวดึงข้อมูลไม่ได้ (HTTP ${res.status})`));
-        allRows.push(...(data.rows as unknown[][]));
-        allDays.push(...data.days);
       }
-      const data = { rows: allRows, days: allDays, totalQty: allDays.reduce((a, d) => a + (Number(d.qty) || 0), 0) };
 
-      // แถวจาก G080 อยู่ตำแหน่งคอลัมน์เดิมของไฟล์ → อ่านผ่าน Column Mapping เดียวกับการอัปโหลดไฟล์
+      // แถวจากทั้ง 2 คลังอยู่ผังคอลัมน์ G080 (ลำพูนจัดให้แล้วที่ server) → อ่านผ่าน Column Mapping เดียวกับการอัปโหลดไฟล์
       const idx = {
         province: columnLetterToIndex(columnMapping.province),
         store: columnLetterToIndex(columnMapping.store),
@@ -259,10 +297,10 @@ export default function App() {
       };
       const txt = (row: unknown[], i: number) => String(row[i] ?? '').trim();
       const stamp = Date.now();
-      const fetched: RawRecord[] = (data.rows as unknown[][]).map((row, i) => {
+      const fetched: RawRecord[] = allRows.map(({ src, row }, i) => {
         const q = Number(row[idx.qty]);
         return {
-          id: `g080-${i}-${stamp}`,
+          id: `${src}-${i}-${stamp}`,
           province: txt(row, idx.province),
           store: txt(row, idx.store),
           bill: txt(row, idx.bill),
@@ -273,23 +311,31 @@ export default function App() {
         };
       });
 
-      const emptyDays = (data.days as { date: string; empty: boolean }[]).filter(d => d.empty).map(d => thaiDate(d.date));
+      const period = `วันเบิก ${thaiDate(g080From)} – ${thaiDate(g080To)}`;
       if (fetched.length === 0) {
-        setFeedback({ type: 'error', message: `❌ G080 ไม่มีงานเบิกในวันเบิก ${thaiDate(g080From)} – ${thaiDate(g080To)}` });
+        setFeedback({ type: 'error', message: `❌ ${sources.map(s => s.name).join(' และ ')} ไม่มีงานเบิกใน${period}` + sahaNotes(cancelled, [...unknownAxtra]) });
         return;
       }
       const foundProvs = Array.from(new Set(fetched.map(r => r.province).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'th'));
       setRecords(fetched);
       const defaultSelected = foundProvs.filter(p => ["พิษณุโลก", "สุโขทัย"].includes(p));
       setSelectedProvinces(defaultSelected.length > 0 ? defaultSelected : foundProvs.slice(0, 3));
+      const totalQty = Object.values(qtyBySrc).reduce((a, b) => a + b, 0);
+      const perSrc = sources.length > 1
+        ? ` (${sources.map(s => `${s.name} ${qtyBySrc[s.key].toLocaleString()}`).join(' · ')})`
+        : '';
+      const emptyNote = sources
+        .filter(s => emptyBySrc[s.key].length)
+        .map(s => `${s.name} ไม่มีงาน: ${emptyBySrc[s.key].join(', ')}`).join(' · ');
       setFeedback({
         type: 'success',
-        message: `✔️ ดึงจาก G080 สำเร็จ ${fetched.length.toLocaleString()} แถว · รวม ${Number(data.totalQty).toLocaleString()} หีบ (วันเบิก ${thaiDate(g080From)} – ${thaiDate(g080To)})`
-          + (emptyDays.length ? ` · วันที่ไม่มีงาน: ${emptyDays.join(', ')}` : '')
-          + ` · จังหวัดที่พบ: ${foundProvs.join(', ')}`,
+        message: `✔️ ดึงจาก ${sources.map(s => s.name).join(' + ')} สำเร็จ ${fetched.length.toLocaleString()} แถว · รวม ${totalQty.toLocaleString()} หีบ${perSrc} (${period})`
+          + (emptyNote ? ` · ${emptyNote}` : '')
+          + ` · จังหวัดที่พบ: ${foundProvs.join(', ')}`
+          + sahaNotes(cancelled, [...unknownAxtra]),
       });
     } catch (err: any) {
-      setFeedback({ type: 'error', message: '❌ ดึงจาก G080 ไม่สำเร็จ: ' + (err?.message || String(err)) });
+      setFeedback({ type: 'error', message: '❌ ดึงข้อมูลสหพัฒน์ไม่สำเร็จ: ' + (err?.message || String(err)) });
     } finally {
       setIsProcessing(false);
     }
@@ -330,7 +376,8 @@ export default function App() {
         setSelectedProvinces(defaultSelected.length > 0 ? defaultSelected : foundProvs.slice(0, 3));
         setFeedback({
           type: 'success',
-          message: `✔️ ลากวางไฟล์เสร็จสิ้น! โหลดข้อมูลสำเร็จ ${result.records.length} แถว`
+          message: `✔️ ลากวางไฟล์เสร็จสิ้น! โหลดข้อมูลสำเร็จ ${result.records.length} แถว${result.isLamphun ? ' (ไฟล์คลังลำพูน — จัดคอลัมน์ให้ตรงผัง G080 แล้ว)' : ''}`
+            + sahaNotes(result.cancelled, result.unknownAxtra)
         });
       }
     } catch (err: any) {
@@ -744,8 +791,18 @@ export default function App() {
             {/* ดึงงานเบิกจาก G080 (trg080.sslog.co.th) โดยตรง แทนการ export ไฟล์เอง */}
             <div className="mt-4 rounded-xl border border-slate-200 p-3">
               <p className="text-xs font-semibold text-slate-700 mb-2 flex items-center gap-1">
-                <CloudDownload className="w-4 h-4 text-[#1B365D]" /> หรือดึงจากระบบ G080 อัตโนมัติ (ตามวันเบิก)
+                <CloudDownload className="w-4 h-4 text-[#1B365D]" /> หรือดึงจากระบบสหพัฒน์อัตโนมัติ (ตามวันเบิก)
               </p>
+              <div className="flex flex-wrap gap-x-4 gap-y-1 mb-2 text-[11px] text-slate-600">
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input type="checkbox" checked={useG080} disabled={isProcessing} onChange={e => setUseG080(e.target.checked)} className="accent-[#1B365D]" />
+                  G080 (ศรีราชา)
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input type="checkbox" checked={useLamphun} disabled={isProcessing} onChange={e => setUseLamphun(e.target.checked)} className="accent-[#1B365D]" />
+                  ลำพูน (G010/G101)
+                </label>
+              </div>
               <div className="grid grid-cols-2 gap-2">
                 <label className="text-[11px] text-slate-500">ตั้งแต่วันเบิก
                   <input type="date" value={g080From} max={todayIso()} disabled={isProcessing}
@@ -765,12 +822,12 @@ export default function App() {
                     className="mt-1 w-full border border-slate-200 rounded-lg px-2 py-1.5 text-xs text-slate-700" />
                 </label>
               )}
-              <button onClick={pullFromG080} disabled={isProcessing}
+              <button onClick={pullFromSaha} disabled={isProcessing || (!useG080 && !useLamphun)}
                 className="mt-2 w-full text-white text-xs font-semibold rounded-lg py-2 flex items-center justify-center gap-1.5 disabled:opacity-50"
                 style={{ backgroundColor: NAVY }}>
-                <CloudDownload className="w-4 h-4" /> {isProcessing ? 'กำลังดึงข้อมูล...' : 'ดึงจาก G080'}
+                <CloudDownload className="w-4 h-4" /> {isProcessing ? 'กำลังดึงข้อมูล...' : (sourceLabel ? `ดึงจาก ${sourceLabel}` : 'เลือกคลังก่อน')}
               </button>
-              <p className="text-[11px] text-slate-400 mt-1.5">ดึงได้ครั้งละไม่เกิน 31 วัน (ระบบดึงทีละวัน)</p>
+              <p className="text-[11px] text-slate-400 mt-1.5">ดึงได้ครั้งละไม่เกิน 31 วัน (ระบบดึงทีละวัน) · บิลที่สหพัฒน์ยกเลิก (CANCEL) ตัดออกให้อัตโนมัติ</p>
             </div>
 
             <div className="mt-4 bg-blue-50/50 rounded-lg p-3 text-xs text-slate-600 border border-blue-100">
