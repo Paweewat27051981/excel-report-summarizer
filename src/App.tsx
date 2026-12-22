@@ -308,6 +308,7 @@ export default function App() {
           pName: txt(row, idx.pName),
           qty: isNaN(q) ? 0 : q,
           truck: txt(row, idx.truck),
+          source: src === 'g080' ? 'G080' : 'ลำพูน',   // ใช้แยกชีทตอน export
         };
       });
 

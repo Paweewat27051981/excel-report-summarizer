@@ -125,6 +125,8 @@ export async function parseUploadedExcel(
         // บิลที่สหพัฒน์ยกเลิก: คอลัมน์ "เลขที่ชุด" = CANCEL → ตัดออกทั้งใบ (ผู้ใช้สั่ง 22 ธ.ค.69) · ไฟล์ที่ไม่มีคอลัมน์นี้ = ไม่ตัด
         //   แถวหัวตาราง (แถว 0) ไม่ส่งเข้าไป · ซ่อมไทยก่อนเทียบเลขบิล
         const setCol = header.indexOf('เลขที่ชุด');
+        // คลังของไฟล์ (ใช้แยกชีทตอน export): ไฟล์ลำพูน / หัวตาราง G080 (มี PO. + เลขที่ชุด) / ไม่รู้ = ว่าง
+        const source = isLamphun ? 'ลำพูน' : (setCol >= 0 && header.includes('PO.') ? 'G080' : undefined);
         let cancelled: CancelSummary = { bills: [], rows: 0, qty: 0 };
         if (setCol >= 0) {
           const cut = splitCancelled(
@@ -190,7 +192,8 @@ export async function parseUploadedExcel(
             pCode,
             pName,
             qty,
-            truck
+            truck,
+            source
           });
         }
 
@@ -224,6 +227,12 @@ export async function generateFilteredReport(
   selectedProvinces: string[],
   outputFileName: string = "รายงานสรุปการจัดส่งสินค้า แยกรายร้านค้าพร้อมยอดรวมย่อย.xlsx"
 ): Promise<void> {
+  const wb = buildReportWorkbook(rawRecords, selectedProvinces);
+  await downloadWorkbook(wb, outputFileName);
+}
+
+/** สร้างไฟล์รายงาน (ไม่ดาวน์โหลด) — แยกออกมาให้เทสต์ใน Node เปิดอ่านชีท/สูตรได้ */
+export function buildReportWorkbook(rawRecords: RawRecord[], selectedProvinces: string[]): ExcelJS.Workbook {
   // 1. Filter and sort similar to raw_data.sort(key=lambda x: (x[0], x[1], x[2]))
   // Index values in raw_data are: 0=prov, 1=store, 2=bill, 3=p_code, 4=p_name, 5=qty
   const filteredData = rawRecords.filter((rec) => selectedProvinces.includes(rec.province));
@@ -244,10 +253,8 @@ export async function generateFilteredReport(
   }
 
   // 2. Initialize ExcelJS workbook
+  // 2. Initialize ExcelJS workbook (สไตล์ใช้ร่วมทุกชีท)
   const wb = new ExcelJS.Workbook();
-  const ws = wb.addWorksheet("รายงานสรุปแยกจังหวัด", {
-    views: [{ showGridLines: true }]
-  });
 
   // Fonts definition (incorporating "Cordia New" style with fallback to TH Sarabun / Arial)
   const fontTitle: Partial<ExcelJS.Font> = { name: "Cordia New", size: 18, bold: true, color: { argb: "FF1B365D" } };
@@ -282,379 +289,422 @@ export async function generateFilteredReport(
     bottom: { style: "double", color: { argb: "FF1B365D" } }
   };
 
-  // Sheet title - row 1
-  ws.getCell("A1").value = `รายงานสรุปการจัดส่งสินค้า แยกรายร้านค้าพร้อมยอดรวมย่อย (${selectedProvinces.join(" & ")})`;
-  ws.getCell("A1").font = fontTitle;
-  ws.getRow(1).height = 30;
+  /** ชีท "แยกจังหวัด" ของชุดข้อมูล 1 ชุด · tag = ต่อท้ายหัวรายงาน/ยอดรวม (เช่น " · คลัง G080") */
+  const addProvinceSheet = (sheetName: string, filteredData: RawRecord[], tag: string) => {
+    const ws = wb.addWorksheet(sheetName, {
+      views: [{ showGridLines: true }]
+    });
 
-  // Header table - row 3
-  const headers = ["จังหวัด", "ร้านค้า", "เลขที่บิล", "รหัสสินค้า", "สินค้า", "จำนวน(หีบ)"];
-  const headerRow = ws.getRow(3);
-  headerRow.height = 25;
+    // Sheet title - row 1
+    ws.getCell("A1").value = `รายงานสรุปการจัดส่งสินค้า แยกรายร้านค้าพร้อมยอดรวมย่อย (${selectedProvinces.join(" & ")})${tag}`;
+    ws.getCell("A1").font = fontTitle;
+    ws.getRow(1).height = 30;
 
-  headers.forEach((header, colIdx) => {
-    const cell = headerRow.getCell(colIdx + 1);
-    cell.value = header;
-    cell.font = fontHeader;
-    cell.fill = fillHeader;
-    cell.alignment = { horizontal: "center", vertical: "middle" };
-    cell.border = thinBorder;
-  });
+    // Header table - row 3
+    const headers = ["จังหวัด", "ร้านค้า", "เลขที่บิล", "รหัสสินค้า", "สินค้า", "จำนวน(หีบ)"];
+    const headerRow = ws.getRow(3);
+    headerRow.height = 25;
 
-  let currentRowNum = 4;
-  const provTotalRows: number[] = [];
+    headers.forEach((header, colIdx) => {
+      const cell = headerRow.getCell(colIdx + 1);
+      cell.value = header;
+      cell.font = fontHeader;
+      cell.fill = fillHeader;
+      cell.alignment = { horizontal: "center", vertical: "middle" };
+      cell.border = thinBorder;
+    });
 
-  // Loop provinces sequentially
-  for (const targetProv of selectedProvinces) {
-    const provData = filteredData.filter((x) => x.province === targetProv);
-    if (provData.length === 0) continue;
+    let currentRowNum = 4;
+    const provTotalRows: number[] = [];
 
-    let idx = 0;
-    const totalProvItems = provData.length;
-    const storeSubtotalRows: number[] = [];
+    // Loop provinces sequentially
+    for (const targetProv of selectedProvinces) {
+      const provData = filteredData.filter((x) => x.province === targetProv);
+      if (provData.length === 0) continue;
 
-    // Loop store inside province
-    while (idx < totalProvItems) {
-      const currentStore = provData[idx].store;
-      const startRow = currentRowNum;
-      let zebraFlag = false;
+      let idx = 0;
+      const totalProvItems = provData.length;
+      const storeSubtotalRows: number[] = [];
 
-      while (idx < totalProvItems && provData[idx].store === currentStore) {
-        const item = provData[idx];
-        const itemRow = ws.getRow(currentRowNum);
-        itemRow.height = 20;
+      // Loop store inside province
+      while (idx < totalProvItems) {
+        const currentStore = provData[idx].store;
+        const startRow = currentRowNum;
+        let zebraFlag = false;
 
-        const rowValues = [item.province, item.store, item.bill, item.pCode, item.pName, item.qty];
+        while (idx < totalProvItems && provData[idx].store === currentStore) {
+          const item = provData[idx];
+          const itemRow = ws.getRow(currentRowNum);
+          itemRow.height = 20;
 
-        rowValues.forEach((val, colIdx) => {
-          const cell = itemRow.getCell(colIdx + 1);
-          cell.value = val;
-          cell.font = fontBody;
-          cell.border = thinBorder;
+          const rowValues = [item.province, item.store, item.bill, item.pCode, item.pName, item.qty];
 
-          // Alignments according to spec
-          if (colIdx === 0 || colIdx === 1 || colIdx === 4) {
-            cell.alignment = { horizontal: "left", vertical: "middle" };
-          } else if (colIdx === 2 || colIdx === 3) {
-            cell.alignment = { horizontal: "center", vertical: "middle" };
-          } else if (colIdx === 5) {
-            cell.alignment = { horizontal: "right", vertical: "middle" };
-            cell.numFmt = "#,##0";
+          rowValues.forEach((val, colIdx) => {
+            const cell = itemRow.getCell(colIdx + 1);
+            cell.value = val;
+            cell.font = fontBody;
+            cell.border = thinBorder;
+
+            // Alignments according to spec
+            if (colIdx === 0 || colIdx === 1 || colIdx === 4) {
+              cell.alignment = { horizontal: "left", vertical: "middle" };
+            } else if (colIdx === 2 || colIdx === 3) {
+              cell.alignment = { horizontal: "center", vertical: "middle" };
+            } else if (colIdx === 5) {
+              cell.alignment = { horizontal: "right", vertical: "middle" };
+              cell.numFmt = "#,##0";
+            }
+
+            if (zebraFlag) {
+              cell.fill = fillZebra;
+            }
+          });
+
+          currentRowNum++;
+          zebraFlag = !zebraFlag;
+          idx++;
+        }
+
+        const endRow = currentRowNum - 1;
+
+        // Subtotal row for store - Merge columns 1-5 (A to E)
+        ws.mergeCells(currentRowNum, 1, currentRowNum, 5);
+        const subtotalLabelCell = ws.getCell(`A${currentRowNum}`);
+        subtotalLabelCell.value = `รวมย่อยร้าน - ${currentStore}`;
+        subtotalLabelCell.font = fontSubtotal;
+        subtotalLabelCell.alignment = { horizontal: "left", vertical: "middle" };
+
+        // Apply style to columns 1-5 of this subtotal row
+        for (let c = 1; c <= 5; c++) {
+          const cell = ws.getCell(currentRowNum, c);
+          cell.fill = fillSubtotal;
+          cell.border = subtotalBorder;
+          if (c > 1) {
+            cell.font = fontSubtotal; // set font for merged area cells to ensure style correctness
           }
+        }
 
-          if (zebraFlag) {
-            cell.fill = fillZebra;
-          }
-        });
+        // Column 6 (F): Sum of quantity using formula =SUM(F{startRow}:F{endRow})
+        const subCell = ws.getCell(`F${currentRowNum}`);
+        subCell.value = { formula: `SUM(F${startRow}:F${endRow})` };
+        subCell.font = fontSubtotal;
+        subCell.alignment = { horizontal: "right", vertical: "middle" };
+        subCell.numFmt = "#,##0";
+        subCell.fill = fillSubtotal;
+        subCell.border = subtotalBorder;
 
+        storeSubtotalRows.push(currentRowNum);
+        ws.getRow(currentRowNum).height = 20;
         currentRowNum++;
-        zebraFlag = !zebraFlag;
-        idx++;
       }
 
-      const endRow = currentRowNum - 1;
-
-      // Subtotal row for store - Merge columns 1-5 (A to E)
+      // Provincial Total Row - Merge columns 1-5 (A to E)
       ws.mergeCells(currentRowNum, 1, currentRowNum, 5);
-      const subtotalLabelCell = ws.getCell(`A${currentRowNum}`);
-      subtotalLabelCell.value = `รวมย่อยร้าน - ${currentStore}`;
-      subtotalLabelCell.font = fontSubtotal;
-      subtotalLabelCell.alignment = { horizontal: "left", vertical: "middle" };
+      const provLabelCell = ws.getCell(`A${currentRowNum}`);
+      provLabelCell.value = `รวมทั้งสิ้น จังหวัด${targetProv}`;
+      provLabelCell.font = fontProvTotal;
+      provLabelCell.alignment = { horizontal: "left", vertical: "middle" };
 
-      // Apply style to columns 1-5 of this subtotal row
+      // Fill style to columns 1-5 of this prov total row
       for (let c = 1; c <= 5; c++) {
         const cell = ws.getCell(currentRowNum, c);
-        cell.fill = fillSubtotal;
+        cell.fill = fillProvTotal;
         cell.border = subtotalBorder;
         if (c > 1) {
-          cell.font = fontSubtotal; // set font for merged area cells to ensure style correctness
+          cell.font = fontProvTotal;
         }
       }
 
-      // Column 6 (F): Sum of quantity using formula =SUM(F{startRow}:F{endRow})
-      const subCell = ws.getCell(`F${currentRowNum}`);
-      subCell.value = { formula: `SUM(F${startRow}:F${endRow})` };
-      subCell.font = fontSubtotal;
-      subCell.alignment = { horizontal: "right", vertical: "middle" };
-      subCell.numFmt = "#,##0";
-      subCell.fill = fillSubtotal;
-      subCell.border = subtotalBorder;
+      // Column 6 Provincial formula: =F10+F15+F22 (summing the individual store rows)
+      const provFormula = storeSubtotalRows.length > 0
+        ? storeSubtotalRows.map(r => `F${r}`).join("+")
+        : "0";
 
-      storeSubtotalRows.push(currentRowNum);
-      ws.getRow(currentRowNum).height = 20;
-      currentRowNum++;
+      const provCell = ws.getCell(`F${currentRowNum}`);
+      provCell.value = { formula: provFormula };
+      provCell.font = fontProvTotal;
+      provCell.alignment = { horizontal: "right", vertical: "middle" };
+      provCell.numFmt = "#,##0";
+      provCell.fill = fillProvTotal;
+      provCell.border = subtotalBorder;
+
+      provTotalRows.push(currentRowNum);
+      ws.getRow(currentRowNum).height = 22;
+      currentRowNum += 2; // skip a row (creates blank row, active row index jumps)
     }
 
-    // Provincial Total Row - Merge columns 1-5 (A to E)
-    ws.mergeCells(currentRowNum, 1, currentRowNum, 5);
-    const provLabelCell = ws.getCell(`A${currentRowNum}`);
-    provLabelCell.value = `รวมทั้งสิ้น จังหวัด${targetProv}`;
-    provLabelCell.font = fontProvTotal;
-    provLabelCell.alignment = { horizontal: "left", vertical: "middle" };
+    // Grand Total Row back down one (remove trailing spacing gap row increment)
+    currentRowNum--;
 
-    // Fill style to columns 1-5 of this prov total row
+    // Merge columns 1-5
+    ws.mergeCells(currentRowNum, 1, currentRowNum, 5);
+    const grandLabelCell = ws.getCell(`A${currentRowNum}`);
+    grandLabelCell.value = `รวมทั้งสิ้นสุทธิ (${selectedProvinces.join(" & ")})${tag}`;
+    grandLabelCell.font = fontTotal;
+    grandLabelCell.alignment = { horizontal: "left", vertical: "middle" };
+
     for (let c = 1; c <= 5; c++) {
       const cell = ws.getCell(currentRowNum, c);
-      cell.fill = fillProvTotal;
-      cell.border = subtotalBorder;
+      cell.fill = fillTotal;
+      cell.border = totalBorder;
       if (c > 1) {
-        cell.font = fontProvTotal;
+        cell.font = fontTotal;
       }
     }
 
-    // Column 6 Provincial formula: =F10+F15+F22 (summing the individual store rows)
-    const provFormula = storeSubtotalRows.length > 0
-      ? storeSubtotalRows.map(r => `F${r}`).join("+")
+    const grandFormula = provTotalRows.length > 0
+      ? provTotalRows.map(r => `F${r}`).join("+")
       : "0";
 
-    const provCell = ws.getCell(`F${currentRowNum}`);
-    provCell.value = { formula: provFormula };
-    provCell.font = fontProvTotal;
-    provCell.alignment = { horizontal: "right", vertical: "middle" };
-    provCell.numFmt = "#,##0";
-    provCell.fill = fillProvTotal;
-    provCell.border = subtotalBorder;
+    const totalCell = ws.getCell(`F${currentRowNum}`);
+    totalCell.value = { formula: grandFormula };
+    totalCell.font = fontTotal;
+    totalCell.alignment = { horizontal: "right", vertical: "middle" };
+    totalCell.numFmt = "#,##0";
+    totalCell.fill = fillTotal;
+    totalCell.border = totalBorder;
+    ws.getRow(currentRowNum).height = 26;
 
-    provTotalRows.push(currentRowNum);
-    ws.getRow(currentRowNum).height = 22;
-    currentRowNum += 2; // skip a row (creates blank row, active row index jumps)
-  }
-
-  // Grand Total Row back down one (remove trailing spacing gap row increment)
-  currentRowNum--;
-
-  // Merge columns 1-5
-  ws.mergeCells(currentRowNum, 1, currentRowNum, 5);
-  const grandLabelCell = ws.getCell(`A${currentRowNum}`);
-  grandLabelCell.value = `รวมทั้งสิ้นสุทธิ (${selectedProvinces.join(" & ")})`;
-  grandLabelCell.font = fontTotal;
-  grandLabelCell.alignment = { horizontal: "left", vertical: "middle" };
-
-  for (let c = 1; c <= 5; c++) {
-    const cell = ws.getCell(currentRowNum, c);
-    cell.fill = fillTotal;
-    cell.border = totalBorder;
-    if (c > 1) {
-      cell.font = fontTotal;
-    }
-  }
-
-  const grandFormula = provTotalRows.length > 0
-    ? provTotalRows.map(r => `F${r}`).join("+")
-    : "0";
-
-  const totalCell = ws.getCell(`F${currentRowNum}`);
-  totalCell.value = { formula: grandFormula };
-  totalCell.font = fontTotal;
-  totalCell.alignment = { horizontal: "right", vertical: "middle" };
-  totalCell.numFmt = "#,##0";
-  totalCell.fill = fillTotal;
-  totalCell.border = totalBorder;
-  ws.getRow(currentRowNum).height = 26;
-
-  // Set widths explicitly
-  const widths = [14, 45, 16, 16, 45, 14];
-  widths.forEach((w, idx) => {
-    ws.getColumn(idx + 1).width = w;
-  });
+    // Set widths explicitly
+    const widths = [14, 45, 16, 16, 45, 14];
+    widths.forEach((w, idx) => {
+      ws.getColumn(idx + 1).width = w;
+    });
+  };
 
   // ============================================================
   // SHEET 2: "สรุปยอดตามทะเบียนรถ" — เน้นทะเบียนรถและร้านค้า
   // Group by Truck -> Store, with: store subtotal -> truck total -> grand total
   // Column order: ทะเบียนรถ | ร้านค้า | จังหวัด | เลขที่บิล | รหัสสินค้า | สินค้า | จำนวน(หีบ)
   // ============================================================
-  const wsTruck = wb.addWorksheet("สรุปยอดตามทะเบียนรถ", {
-    views: [{ showGridLines: true }]
-  });
+  const addTruckSheet = (sheetName: string, filteredData: RawRecord[], tag: string) => {
+    const wsTruck = wb.addWorksheet(sheetName, {
+      views: [{ showGridLines: true }]
+    });
 
-  // Sort: Truck -> Store -> Province -> Bill (no-truck rows go last as "(ไม่ระบุทะเบียนรถ)")
-  const truckData = [...filteredData].sort((a, b) => {
-    const ta = a.truck.trim();
-    const tb = b.truck.trim();
-    if (ta !== tb) {
-      if (!ta) return 1;   // empty truck sinks to bottom
-      if (!tb) return -1;
-      return ta.localeCompare(tb, 'th');
-    }
-    if (a.store !== b.store) return a.store.localeCompare(b.store, 'th');
-    if (a.province !== b.province) return a.province.localeCompare(b.province, 'th');
-    return a.bill.localeCompare(b.bill, 'th');
-  });
 
-  // Title - row 1
-  wsTruck.getCell("A1").value = `รายงานสรุปการจัดส่งสินค้า เน้นทะเบียนรถและร้านค้า (${selectedProvinces.join(" & ")})`;
-  wsTruck.getCell("A1").font = fontTitle;
-  wsTruck.getRow(1).height = 30;
+    // Sort: Truck -> Store -> Province -> Bill (no-truck rows go last as "(ไม่ระบุทะเบียนรถ)")
+    const truckData = [...filteredData].sort((a, b) => {
+      const ta = a.truck.trim();
+      const tb = b.truck.trim();
+      if (ta !== tb) {
+        if (!ta) return 1;   // empty truck sinks to bottom
+        if (!tb) return -1;
+        return ta.localeCompare(tb, 'th');
+      }
+      if (a.store !== b.store) return a.store.localeCompare(b.store, 'th');
+      if (a.province !== b.province) return a.province.localeCompare(b.province, 'th');
+      return a.bill.localeCompare(b.bill, 'th');
+    });
 
-  // Header table - row 3 (truck first, then store, then province)
-  const truckHeaders = ["ทะเบียนรถ", "ร้านค้า", "จังหวัด", "เลขที่บิล", "รหัสสินค้า", "สินค้า", "จำนวน(หีบ)"];
-  const truckHeaderRow = wsTruck.getRow(3);
-  truckHeaderRow.height = 25;
-  truckHeaders.forEach((header, colIdx) => {
-    const cell = truckHeaderRow.getCell(colIdx + 1);
-    cell.value = header;
-    cell.font = fontHeader;
-    cell.fill = fillHeader;
-    cell.alignment = { horizontal: "center", vertical: "middle" };
-    cell.border = thinBorder;
-  });
+    // Title - row 1
+    wsTruck.getCell("A1").value = `รายงานสรุปการจัดส่งสินค้า เน้นทะเบียนรถและร้านค้า (${selectedProvinces.join(" & ")})${tag}`;
+    wsTruck.getCell("A1").font = fontTitle;
+    wsTruck.getRow(1).height = 30;
 
-  let truckRowNum = 4;
-  const truckTotalRows: number[] = [];
-  let tIdx = 0;
-  const truckTotalLen = truckData.length;
+    // Header table - row 3 (truck first, then store, then province)
+    const truckHeaders = ["ทะเบียนรถ", "ร้านค้า", "จังหวัด", "เลขที่บิล", "รหัสสินค้า", "สินค้า", "จำนวน(หีบ)"];
+    const truckHeaderRow = wsTruck.getRow(3);
+    truckHeaderRow.height = 25;
+    truckHeaders.forEach((header, colIdx) => {
+      const cell = truckHeaderRow.getCell(colIdx + 1);
+      cell.value = header;
+      cell.font = fontHeader;
+      cell.fill = fillHeader;
+      cell.alignment = { horizontal: "center", vertical: "middle" };
+      cell.border = thinBorder;
+    });
 
-  // Loop trucks sequentially
-  while (tIdx < truckTotalLen) {
-    const currentTruck = truckData[tIdx].truck.trim();
-    const truckLabel = currentTruck || "(ไม่ระบุทะเบียนรถ)";
-    const storeSubtotalRows: number[] = [];
+    let truckRowNum = 4;
+    const truckTotalRows: number[] = [];
+    let tIdx = 0;
+    const truckTotalLen = truckData.length;
 
-    // Loop stores within this truck
-    while (tIdx < truckTotalLen && truckData[tIdx].truck.trim() === currentTruck) {
-      const currentStore = truckData[tIdx].store;
-      const startRow = truckRowNum;
-      let zebraFlag = false;
+    // Loop trucks sequentially
+    while (tIdx < truckTotalLen) {
+      const currentTruck = truckData[tIdx].truck.trim();
+      const truckLabel = currentTruck || "(ไม่ระบุทะเบียนรถ)";
+      const storeSubtotalRows: number[] = [];
 
-      while (
-        tIdx < truckTotalLen &&
-        truckData[tIdx].truck.trim() === currentTruck &&
-        truckData[tIdx].store === currentStore
-      ) {
-        const item = truckData[tIdx];
-        const itemRow = wsTruck.getRow(truckRowNum);
-        itemRow.height = 20;
+      // Loop stores within this truck
+      while (tIdx < truckTotalLen && truckData[tIdx].truck.trim() === currentTruck) {
+        const currentStore = truckData[tIdx].store;
+        const startRow = truckRowNum;
+        let zebraFlag = false;
 
-        // Column order: truck, store, province, bill, pCode, pName, qty
-        const rowValues = [truckLabel, item.store, item.province, item.bill, item.pCode, item.pName, item.qty];
+        while (
+          tIdx < truckTotalLen &&
+          truckData[tIdx].truck.trim() === currentTruck &&
+          truckData[tIdx].store === currentStore
+        ) {
+          const item = truckData[tIdx];
+          const itemRow = wsTruck.getRow(truckRowNum);
+          itemRow.height = 20;
 
-        rowValues.forEach((val, colIdx) => {
-          const cell = itemRow.getCell(colIdx + 1);
-          cell.value = val;
-          cell.font = fontBody;
-          cell.border = thinBorder;
+          // Column order: truck, store, province, bill, pCode, pName, qty
+          const rowValues = [truckLabel, item.store, item.province, item.bill, item.pCode, item.pName, item.qty];
 
-          // cols 1,2,6 left | 3,4,5 center | 7 right
-          if (colIdx === 0 || colIdx === 1 || colIdx === 5) {
-            cell.alignment = { horizontal: "left", vertical: "middle" };
-          } else if (colIdx === 2 || colIdx === 3 || colIdx === 4) {
-            cell.alignment = { horizontal: "center", vertical: "middle" };
-          } else if (colIdx === 6) {
-            cell.alignment = { horizontal: "right", vertical: "middle" };
-            cell.numFmt = "#,##0";
+          rowValues.forEach((val, colIdx) => {
+            const cell = itemRow.getCell(colIdx + 1);
+            cell.value = val;
+            cell.font = fontBody;
+            cell.border = thinBorder;
+
+            // cols 1,2,6 left | 3,4,5 center | 7 right
+            if (colIdx === 0 || colIdx === 1 || colIdx === 5) {
+              cell.alignment = { horizontal: "left", vertical: "middle" };
+            } else if (colIdx === 2 || colIdx === 3 || colIdx === 4) {
+              cell.alignment = { horizontal: "center", vertical: "middle" };
+            } else if (colIdx === 6) {
+              cell.alignment = { horizontal: "right", vertical: "middle" };
+              cell.numFmt = "#,##0";
+            }
+
+            if (zebraFlag) {
+              cell.fill = fillZebra;
+            }
+          });
+
+          truckRowNum++;
+          zebraFlag = !zebraFlag;
+          tIdx++;
+        }
+
+        const endRow = truckRowNum - 1;
+
+        // Store subtotal row - merge columns 1-6 (A to F)
+        wsTruck.mergeCells(truckRowNum, 1, truckRowNum, 6);
+        const subLabelCell = wsTruck.getCell(`A${truckRowNum}`);
+        subLabelCell.value = `รวมย่อยร้าน - ${currentStore}`;
+        subLabelCell.font = fontSubtotal;
+        subLabelCell.alignment = { horizontal: "left", vertical: "middle" };
+
+        for (let c = 1; c <= 6; c++) {
+          const cell = wsTruck.getCell(truckRowNum, c);
+          cell.fill = fillSubtotal;
+          cell.border = subtotalBorder;
+          if (c > 1) {
+            cell.font = fontSubtotal;
           }
+        }
 
-          if (zebraFlag) {
-            cell.fill = fillZebra;
-          }
-        });
+        // Column 7 (G): sum of qty for this store
+        const subCell = wsTruck.getCell(`G${truckRowNum}`);
+        subCell.value = { formula: `SUM(G${startRow}:G${endRow})` };
+        subCell.font = fontSubtotal;
+        subCell.alignment = { horizontal: "right", vertical: "middle" };
+        subCell.numFmt = "#,##0";
+        subCell.fill = fillSubtotal;
+        subCell.border = subtotalBorder;
 
+        storeSubtotalRows.push(truckRowNum);
+        wsTruck.getRow(truckRowNum).height = 20;
         truckRowNum++;
-        zebraFlag = !zebraFlag;
-        tIdx++;
       }
 
-      const endRow = truckRowNum - 1;
-
-      // Store subtotal row - merge columns 1-6 (A to F)
+      // Truck total row - merge columns 1-6 (A to F)
       wsTruck.mergeCells(truckRowNum, 1, truckRowNum, 6);
-      const subLabelCell = wsTruck.getCell(`A${truckRowNum}`);
-      subLabelCell.value = `รวมย่อยร้าน - ${currentStore}`;
-      subLabelCell.font = fontSubtotal;
-      subLabelCell.alignment = { horizontal: "left", vertical: "middle" };
+      const truckLabelCell = wsTruck.getCell(`A${truckRowNum}`);
+      truckLabelCell.value = `รวมยอดรถทะเบียน - ${truckLabel}`;
+      truckLabelCell.font = fontProvTotal;
+      truckLabelCell.alignment = { horizontal: "left", vertical: "middle" };
 
       for (let c = 1; c <= 6; c++) {
         const cell = wsTruck.getCell(truckRowNum, c);
-        cell.fill = fillSubtotal;
+        cell.fill = fillProvTotal;
         cell.border = subtotalBorder;
         if (c > 1) {
-          cell.font = fontSubtotal;
+          cell.font = fontProvTotal;
         }
       }
 
-      // Column 7 (G): sum of qty for this store
-      const subCell = wsTruck.getCell(`G${truckRowNum}`);
-      subCell.value = { formula: `SUM(G${startRow}:G${endRow})` };
-      subCell.font = fontSubtotal;
-      subCell.alignment = { horizontal: "right", vertical: "middle" };
-      subCell.numFmt = "#,##0";
-      subCell.fill = fillSubtotal;
-      subCell.border = subtotalBorder;
+      // Column 7 (G): sum of the store subtotal rows for this truck
+      const truckFormula = storeSubtotalRows.length > 0
+        ? storeSubtotalRows.map(r => `G${r}`).join("+")
+        : "0";
+      const truckCell = wsTruck.getCell(`G${truckRowNum}`);
+      truckCell.value = { formula: truckFormula };
+      truckCell.font = fontProvTotal;
+      truckCell.alignment = { horizontal: "right", vertical: "middle" };
+      truckCell.numFmt = "#,##0";
+      truckCell.fill = fillProvTotal;
+      truckCell.border = subtotalBorder;
 
-      storeSubtotalRows.push(truckRowNum);
-      wsTruck.getRow(truckRowNum).height = 20;
-      truckRowNum++;
+      truckTotalRows.push(truckRowNum);
+      wsTruck.getRow(truckRowNum).height = 22;
+      truckRowNum += 2; // blank spacer row between trucks
     }
 
-    // Truck total row - merge columns 1-6 (A to F)
+    // Grand Total Row (sum of all truck totals)
+    truckRowNum--;
     wsTruck.mergeCells(truckRowNum, 1, truckRowNum, 6);
-    const truckLabelCell = wsTruck.getCell(`A${truckRowNum}`);
-    truckLabelCell.value = `รวมยอดรถทะเบียน - ${truckLabel}`;
-    truckLabelCell.font = fontProvTotal;
-    truckLabelCell.alignment = { horizontal: "left", vertical: "middle" };
+    const truckGrandLabel = wsTruck.getCell(`A${truckRowNum}`);
+    truckGrandLabel.value = `รวมทั้งสิ้นสุทธิ (${selectedProvinces.join(" & ")})${tag}`;
+    truckGrandLabel.font = fontTotal;
+    truckGrandLabel.alignment = { horizontal: "left", vertical: "middle" };
 
     for (let c = 1; c <= 6; c++) {
       const cell = wsTruck.getCell(truckRowNum, c);
-      cell.fill = fillProvTotal;
-      cell.border = subtotalBorder;
+      cell.fill = fillTotal;
+      cell.border = totalBorder;
       if (c > 1) {
-        cell.font = fontProvTotal;
+        cell.font = fontTotal;
       }
     }
 
-    // Column 7 (G): sum of the store subtotal rows for this truck
-    const truckFormula = storeSubtotalRows.length > 0
-      ? storeSubtotalRows.map(r => `G${r}`).join("+")
+    const truckGrandFormula = truckTotalRows.length > 0
+      ? truckTotalRows.map(r => `G${r}`).join("+")
       : "0";
-    const truckCell = wsTruck.getCell(`G${truckRowNum}`);
-    truckCell.value = { formula: truckFormula };
-    truckCell.font = fontProvTotal;
-    truckCell.alignment = { horizontal: "right", vertical: "middle" };
-    truckCell.numFmt = "#,##0";
-    truckCell.fill = fillProvTotal;
-    truckCell.border = subtotalBorder;
 
-    truckTotalRows.push(truckRowNum);
-    wsTruck.getRow(truckRowNum).height = 22;
-    truckRowNum += 2; // blank spacer row between trucks
+    const truckTotalCell = wsTruck.getCell(`G${truckRowNum}`);
+    truckTotalCell.value = { formula: truckGrandFormula };
+    truckTotalCell.font = fontTotal;
+    truckTotalCell.alignment = { horizontal: "right", vertical: "middle" };
+    truckTotalCell.numFmt = "#,##0";
+    truckTotalCell.fill = fillTotal;
+    truckTotalCell.border = totalBorder;
+    wsTruck.getRow(truckRowNum).height = 26;
+
+    // Column widths: truck | store | province | bill | code | name | qty
+    const truckWidths = [18, 45, 14, 16, 16, 45, 14];
+    truckWidths.forEach((w, idx) => {
+      wsTruck.getColumn(idx + 1).width = w;
+    });
+  };
+
+  // ผู้ใช้เลือก 22 ธ.ค.69 "ข. แยกชีทต่อคลัง": ดึงมาหลายคลัง (G080 + ลำพูน) → ชีทแยกของแต่ละคลัง ยอดรวมแยกกัน
+  //   คลังเดียว/ไฟล์ที่ไม่รู้คลัง = 2 ชีทเดิมชื่อเดิม (ไม่เปลี่ยนไฟล์ที่ทีมใช้อยู่)
+  //   ชีททะเบียนรถทำเฉพาะคลังที่มีทะเบียน (ไฟล์ลำพูนไม่มีคอลัมน์ทะเบียน → ทั้งชีทจะเป็น "ไม่ระบุทะเบียนรถ")
+  const SOURCE_ORDER = ['G080', 'ลำพูน'];
+  const groups = new Map<string, RawRecord[]>();
+  for (const r of filteredData) {
+    const k = r.source || 'ไม่ระบุคลัง';
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k)!.push(r);
   }
-
-  // Grand Total Row (sum of all truck totals)
-  truckRowNum--;
-  wsTruck.mergeCells(truckRowNum, 1, truckRowNum, 6);
-  const truckGrandLabel = wsTruck.getCell(`A${truckRowNum}`);
-  truckGrandLabel.value = `รวมทั้งสิ้นสุทธิ (${selectedProvinces.join(" & ")})`;
-  truckGrandLabel.font = fontTotal;
-  truckGrandLabel.alignment = { horizontal: "left", vertical: "middle" };
-
-  for (let c = 1; c <= 6; c++) {
-    const cell = wsTruck.getCell(truckRowNum, c);
-    cell.fill = fillTotal;
-    cell.border = totalBorder;
-    if (c > 1) {
-      cell.font = fontTotal;
+  // แถวที่พิมพ์เพิ่มเอง (ไม่มี source) ไม่นับเป็นคลังใหม่: มีคลังจริงแค่ 1 คลัง → ยังได้ไฟล์แบบเดิม
+  // นับคลังจากข้อมูลที่โหลดทั้งหมด (ก่อนกรองจังหวัด · Codex P2): ดึงมา 2 คลังแต่เลือกจังหวัดที่มีแต่ G080
+  //   → ยังได้ชีท "G080 …" บอกชัดว่าเป็นของคลังไหน (คลังที่ไม่มีแถวในจังหวัดที่เลือก ไม่สร้างชีทว่าง)
+  const knownSources = [...new Set(rawRecords.map(r => r.source).filter(Boolean))];
+  if (knownSources.length <= 1) {
+    addProvinceSheet("รายงานสรุปแยกจังหวัด", filteredData, "");
+    addTruckSheet("สรุปยอดตามทะเบียนรถ", filteredData, "");
+  } else {
+    const keys = [...groups.keys()].sort((a, b) => {
+      const ia = SOURCE_ORDER.indexOf(a), ib = SOURCE_ORDER.indexOf(b);
+      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b, 'th');
+    });
+    for (const k of keys) {
+      const data = groups.get(k)!;
+      addProvinceSheet(`${k} แยกจังหวัด`, data, ` · คลัง ${k}`);
+      if (data.some(r => r.truck.trim())) addTruckSheet(`${k} ตามทะเบียนรถ`, data, ` · คลัง ${k}`);
     }
   }
 
-  const truckGrandFormula = truckTotalRows.length > 0
-    ? truckTotalRows.map(r => `G${r}`).join("+")
-    : "0";
+  return wb;
+}
 
-  const truckTotalCell = wsTruck.getCell(`G${truckRowNum}`);
-  truckTotalCell.value = { formula: truckGrandFormula };
-  truckTotalCell.font = fontTotal;
-  truckTotalCell.alignment = { horizontal: "right", vertical: "middle" };
-  truckTotalCell.numFmt = "#,##0";
-  truckTotalCell.fill = fillTotal;
-  truckTotalCell.border = totalBorder;
-  wsTruck.getRow(truckRowNum).height = 26;
-
-  // Column widths: truck | store | province | bill | code | name | qty
-  const truckWidths = [18, 45, 14, 16, 16, 45, 14];
-  truckWidths.forEach((w, idx) => {
-    wsTruck.getColumn(idx + 1).width = w;
-  });
-
+async function downloadWorkbook(wb: ExcelJS.Workbook, outputFileName: string): Promise<void> {
   // Write and Save
   const buffer = await wb.xlsx.writeBuffer();
   const blob = new Blob([buffer], {

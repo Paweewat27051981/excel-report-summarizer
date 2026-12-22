@@ -12,6 +12,8 @@ export interface RawRecord {
   pName: string;
   qty: number;
   truck: string; // ทะเบียนรถ
+  /** คลังต้นทาง 'G080' | 'ลำพูน' — ใช้แยกชีทตอน export (ผู้ใช้เลือก 22 ธ.ค.69) · ไม่รู้ = ว่าง */
+  source?: string;
 }
 
 export interface ColumnMapping {

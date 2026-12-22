@@ -7,7 +7,9 @@ import * as XLSX from 'xlsx';
 import { config } from 'dotenv';
 import { G080_HEADER, isCancelledSet, isLamphunHeader, lamphunRowToG080, splitCancelled } from '../server/saha';
 import { parseLamphunXls } from '../server/lamphun';
-import { parseUploadedExcel } from '../src/utils/excelProcessor';
+import ExcelJS from 'exceljs';
+import { buildReportWorkbook, parseUploadedExcel } from '../src/utils/excelProcessor';
+import type { RawRecord } from '../src/types';
 
 let fail = 0, pass = 0;
 const ok = (cond: unknown, name: string) => { if (cond) pass++; else { fail++; console.log('  ✗', name); } };
@@ -136,6 +138,52 @@ ok(!isLamphunHeader(G080_HEADER), 'หัว G080 (มี PO.) ไม่ใช�
   eq(empty.records.length, 0, 'อัปโหลดลำพูน: วันว่างจริง ("หีบ") = 0 แถว ไม่ error');
 }
 
+// ── 6. Export แยกชีทต่อคลัง (ผู้ใช้เลือก "ข." 22 ธ.ค.69) ──
+// คำนวณสูตรในไฟล์เอง (SUM(Fa:Fb) / Fa+Fb) → ได้ตัวเลขที่ Excel จะแสดงจริง
+const evalCell = (ws: ExcelJS.Worksheet, addr: string): number => {
+  const v = ws.getCell(addr).value as any;
+  if (typeof v === 'number') return v;
+  if (!v || typeof v !== 'object' || !('formula' in v)) return 0;
+  const f = String(v.formula);
+  const sum = f.match(/^SUM\(([A-Z]+)(\d+):\1(\d+)\)$/);
+  if (sum) { let t = 0; for (let r = +sum[2]; r <= +sum[3]; r++) t += evalCell(ws, `${sum[1]}${r}`); return t; }
+  if (f === '0') return 0;
+  return f.split('+').reduce((t, a) => t + evalCell(ws, a), 0);
+};
+/** ยอดรวมทั้งสิ้นของชีท = แถวสุดท้ายที่ขึ้นต้น "รวมทั้งสิ้นสุทธิ" */
+const grandOf = (ws: ExcelJS.Worksheet, col: string) => {
+  for (let r = ws.rowCount; r >= 1; r--) {
+    if (String(ws.getCell(`A${r}`).value ?? '').startsWith('รวมทั้งสิ้นสุทธิ')) return { total: evalCell(ws, `${col}${r}`), label: String(ws.getCell(`A${r}`).value) };
+  }
+  return { total: NaN, label: '' };
+};
+{
+  const rec = (source: string | undefined, province: string, qty: number, truck = '', bill = 'B'): RawRecord =>
+    ({ id: Math.random().toString(), province, store: 'ร้าน ' + province, bill, pCode: '1', pName: 'x', qty, truck, ...(source ? { source } : {}) });
+  const provs = ['พิษณุโลก', 'พิจิตร'];
+  const mixed = [rec('ลำพูน', 'พิษณุโลก', 7), rec('G080', 'พิษณุโลก', 5, 'กข-1'), rec('G080', 'พิจิตร', 3, 'กข-2'), rec('ลำพูน', 'พิจิตร', 2), rec('G080', 'ตาก', 100, 'กข-1')];
+  const wb = buildReportWorkbook(mixed, provs);
+  eq(wb.worksheets.map(w => w.name), ['G080 แยกจังหวัด', 'G080 ตามทะเบียนรถ', 'ลำพูน แยกจังหวัด'], 'หลายคลัง: ชีทแยกต่อคลัง G080 ก่อน · ลำพูนไม่มีชีททะเบียน');
+  const g = grandOf(wb.getWorksheet('G080 แยกจังหวัด')!, 'F');
+  eq([g.total, g.label.includes('คลัง G080')], [8, true], 'ชีท G080 ยอดรวม 8 (ไม่รวมลำพูน/จังหวัดที่ไม่ได้เลือก)');
+  eq(grandOf(wb.getWorksheet('G080 ตามทะเบียนรถ')!, 'G').total, 8, 'ชีท G080 ทะเบียนรถ ยอดรวม 8');
+  eq(grandOf(wb.getWorksheet('ลำพูน แยกจังหวัด')!, 'F').total, 9, 'ชีทลำพูน ยอดรวม 9');
+  const one = buildReportWorkbook([rec('G080', 'พิษณุโลก', 5, 'กข-1'), rec(undefined, 'พิจิตร', 4)], provs);
+  eq(one.worksheets.map(w => w.name), ['รายงานสรุปแยกจังหวัด', 'สรุปยอดตามทะเบียนรถ'], 'คลังเดียว + แถวพิมพ์เพิ่มเอง = ชีทเดิมชื่อเดิม');
+  eq(grandOf(one.getWorksheet('รายงานสรุปแยกจังหวัด')!, 'F'), { total: 9, label: 'รวมทั้งสิ้นสุทธิ (พิษณุโลก & พิจิตร)' }, 'คลังเดียว: ยอดรวม/หัวข้อเหมือนเดิม');
+  const withManual = buildReportWorkbook([...mixed, rec(undefined, 'พิจิตร', 1)], provs);
+  eq(withManual.worksheets.map(w => w.name).at(-1), 'ไม่ระบุคลัง แยกจังหวัด', 'หลายคลัง + แถวพิมพ์เอง: แยกชีท "ไม่ระบุคลัง" ไม่หาย');
+  const onlyG = buildReportWorkbook(mixed, ['ตาก']);
+  eq([onlyG.worksheets.map(w => w.name), grandOf(onlyG.worksheets[0], 'F').total], [['G080 แยกจังหวัด', 'G080 ตามทะเบียนรถ'], 100],
+    'โหลด 2 คลังแต่จังหวัดที่เลือกมีแค่ G080: ยังเป็นชีท G080 ไม่มีชีทลำพูนว่าง (Codex P2)');
+  const back = new ExcelJS.Workbook();
+  await back.xlsx.load(await wb.xlsx.writeBuffer());
+  eq(back.worksheets.length, 3, 'ไฟล์ที่เขียนออก เปิดกลับได้ครบ 3 ชีท');
+  // อัปโหลดไฟล์ G080 (มีคอลัมน์ PO.) ติดป้าย G080 · ไฟล์ลำพูนติดป้ายลำพูน
+  const gUp = await parseUploadedExcel(fileOf([G080_HEADER, ['1088', '', 'ร้าน ก', '', '', 'พิจิตร', 'G080', '', 'E1', 1, 'x', 3, '', '', '', '', 'กข-1', '']]), MAP, new Set());
+  eq(gUp.records.map(r => r.source), ['G080'], 'อัปโหลด G080: source = G080');
+}
+
 // ── 5. ข้อมูลจริง (ต่อเน็ต) ──
 if (process.argv.includes('--live')) {
   config({ path: '.env.local', quiet: true });
@@ -159,6 +207,16 @@ if (process.argv.includes('--live')) {
   const gBills = new Set(g.rows.map(r => String(r[8]).trim()));
   ok(!l.rows.some(r => gBills.has(String(r[8]).trim())), 'เลขบิลลำพูนไม่ชนกับ G080 (รวมกันไม่นับซ้ำ)');
   console.log(`  ลำพูน 19 ธ.ค.: ${l.totalRows} แถว ${l.totalQty} หีบ · แอ็กซ์ตร้าสาขาใหม่: ${l.unknownAxtra.join(', ') || 'ไม่มี'}`);
+  // Export จริง: แปลงแถวแบบเดียวกับหน้าเว็บ (F/C/I/J/K/L/Q) แล้วดูยอดรวมแต่ละชีท
+  const toRec = (src: string) => (r: unknown[], i: number): RawRecord => ({
+    id: `${src}-${i}`, province: String(r[5] ?? '').trim(), store: String(r[2] ?? '').trim(), bill: String(r[8] ?? '').trim(),
+    pCode: String(r[9] ?? '').trim(), pName: String(r[10] ?? '').trim(), qty: Number(r[11]) || 0, truck: String(r[16] ?? '').trim(), source: src,
+  });
+  const all = [...g.rows.map(toRec('G080')), ...l.rows.map(toRec('ลำพูน'))];
+  const live = buildReportWorkbook(all, [...new Set(all.map(r => r.province))]);
+  const totals = Object.fromEntries(live.worksheets.map(w => [w.name, grandOf(w, w.name.includes('ทะเบียน') ? 'G' : 'F').total]));
+  eq(totals, { 'G080 แยกจังหวัด': g.totalQty, 'G080 ตามทะเบียนรถ': g.totalQty, 'ลำพูน แยกจังหวัด': l.totalQty }, 'Export จริง 19 ธ.ค.: ยอดแต่ละชีทตรงกับที่ดึงมา');
+  console.log('  Export 19 ธ.ค.:', totals);
 }
 
 console.log(`\nผ่าน ${pass} · ไม่ผ่าน ${fail}`);
