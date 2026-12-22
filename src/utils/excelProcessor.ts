@@ -674,7 +674,7 @@ export function buildReportWorkbook(rawRecords: RawRecord[], selectedProvinces: 
 
   // ผู้ใช้เลือก 22 ธ.ค.69 "ข. แยกชีทต่อคลัง": ดึงมาหลายคลัง (G080 + ลำพูน) → ชีทแยกของแต่ละคลัง ยอดรวมแยกกัน
   //   คลังเดียว/ไฟล์ที่ไม่รู้คลัง = 2 ชีทเดิมชื่อเดิม (ไม่เปลี่ยนไฟล์ที่ทีมใช้อยู่)
-  //   ชีททะเบียนรถทำเฉพาะคลังที่มีทะเบียน (ไฟล์ลำพูนไม่มีคอลัมน์ทะเบียน → ทั้งชีทจะเป็น "ไม่ระบุทะเบียนรถ")
+  //   ทุกคลังมีชีททะเบียนรถ (ไฟล์ลำพูนไม่มีคอลัมน์ทะเบียน → แถวลำพูนอยู่กลุ่ม "ไม่ระบุทะเบียนรถ")
   const SOURCE_ORDER = ['G080', 'ลำพูน'];
   const groups = new Map<string, RawRecord[]>();
   for (const r of filteredData) {
@@ -697,7 +697,7 @@ export function buildReportWorkbook(rawRecords: RawRecord[], selectedProvinces: 
     for (const k of keys) {
       const data = groups.get(k)!;
       addProvinceSheet(`${k} แยกจังหวัด`, data, ` · คลัง ${k}`);
-      if (data.some(r => r.truck.trim())) addTruckSheet(`${k} ตามทะเบียนรถ`, data, ` · คลัง ${k}`);
+      addTruckSheet(`${k} ตามทะเบียนรถ`, data, ` · คลัง ${k}`);   // ทุกคลัง (ผู้ใช้ขอ 22 ธ.ค.69 — ลำพูนไม่มีทะเบียน = อยู่ "ไม่ระบุทะเบียนรถ" จนกว่าทีมพิมพ์ทะเบียนในหน้าแก้ไข)
     }
   }
 

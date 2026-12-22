@@ -163,22 +163,23 @@ const grandOf = (ws: ExcelJS.Worksheet, col: string) => {
   const provs = ['พิษณุโลก', 'พิจิตร'];
   const mixed = [rec('ลำพูน', 'พิษณุโลก', 7), rec('G080', 'พิษณุโลก', 5, 'กข-1'), rec('G080', 'พิจิตร', 3, 'กข-2'), rec('ลำพูน', 'พิจิตร', 2), rec('G080', 'ตาก', 100, 'กข-1')];
   const wb = buildReportWorkbook(mixed, provs);
-  eq(wb.worksheets.map(w => w.name), ['G080 แยกจังหวัด', 'G080 ตามทะเบียนรถ', 'ลำพูน แยกจังหวัด'], 'หลายคลัง: ชีทแยกต่อคลัง G080 ก่อน · ลำพูนไม่มีชีททะเบียน');
+  eq(wb.worksheets.map(w => w.name), ['G080 แยกจังหวัด', 'G080 ตามทะเบียนรถ', 'ลำพูน แยกจังหวัด', 'ลำพูน ตามทะเบียนรถ'], 'หลายคลัง: ชีทแยกต่อคลัง G080 ก่อน · ลำพูนมีชีททะเบียนด้วย (ผู้ใช้ขอ)');
   const g = grandOf(wb.getWorksheet('G080 แยกจังหวัด')!, 'F');
   eq([g.total, g.label.includes('คลัง G080')], [8, true], 'ชีท G080 ยอดรวม 8 (ไม่รวมลำพูน/จังหวัดที่ไม่ได้เลือก)');
   eq(grandOf(wb.getWorksheet('G080 ตามทะเบียนรถ')!, 'G').total, 8, 'ชีท G080 ทะเบียนรถ ยอดรวม 8');
   eq(grandOf(wb.getWorksheet('ลำพูน แยกจังหวัด')!, 'F').total, 9, 'ชีทลำพูน ยอดรวม 9');
+  eq(grandOf(wb.getWorksheet('ลำพูน ตามทะเบียนรถ')!, 'G').total, 9, 'ชีทลำพูน ทะเบียนรถ ยอดรวม 9 (ไม่ระบุทะเบียน)');
   const one = buildReportWorkbook([rec('G080', 'พิษณุโลก', 5, 'กข-1'), rec(undefined, 'พิจิตร', 4)], provs);
   eq(one.worksheets.map(w => w.name), ['รายงานสรุปแยกจังหวัด', 'สรุปยอดตามทะเบียนรถ'], 'คลังเดียว + แถวพิมพ์เพิ่มเอง = ชีทเดิมชื่อเดิม');
   eq(grandOf(one.getWorksheet('รายงานสรุปแยกจังหวัด')!, 'F'), { total: 9, label: 'รวมทั้งสิ้นสุทธิ (พิษณุโลก & พิจิตร)' }, 'คลังเดียว: ยอดรวม/หัวข้อเหมือนเดิม');
   const withManual = buildReportWorkbook([...mixed, rec(undefined, 'พิจิตร', 1)], provs);
-  eq(withManual.worksheets.map(w => w.name).at(-1), 'ไม่ระบุคลัง แยกจังหวัด', 'หลายคลัง + แถวพิมพ์เอง: แยกชีท "ไม่ระบุคลัง" ไม่หาย');
+  eq(withManual.worksheets.map(w => w.name).at(-1), 'ไม่ระบุคลัง ตามทะเบียนรถ', 'หลายคลัง + แถวพิมพ์เอง: แยกชีท "ไม่ระบุคลัง" ไม่หาย');
   const onlyG = buildReportWorkbook(mixed, ['ตาก']);
   eq([onlyG.worksheets.map(w => w.name), grandOf(onlyG.worksheets[0], 'F').total], [['G080 แยกจังหวัด', 'G080 ตามทะเบียนรถ'], 100],
     'โหลด 2 คลังแต่จังหวัดที่เลือกมีแค่ G080: ยังเป็นชีท G080 ไม่มีชีทลำพูนว่าง (Codex P2)');
   const back = new ExcelJS.Workbook();
   await back.xlsx.load(await wb.xlsx.writeBuffer());
-  eq(back.worksheets.length, 3, 'ไฟล์ที่เขียนออก เปิดกลับได้ครบ 3 ชีท');
+  eq(back.worksheets.length, 4, 'ไฟล์ที่เขียนออก เปิดกลับได้ครบ 4 ชีท');
   // อัปโหลดไฟล์ G080 (มีคอลัมน์ PO.) ติดป้าย G080 · ไฟล์ลำพูนติดป้ายลำพูน
   const gUp = await parseUploadedExcel(fileOf([G080_HEADER, ['1088', '', 'ร้าน ก', '', '', 'พิจิตร', 'G080', '', 'E1', 1, 'x', 3, '', '', '', '', 'กข-1', '']]), MAP, new Set());
   eq(gUp.records.map(r => r.source), ['G080'], 'อัปโหลด G080: source = G080');
@@ -215,7 +216,7 @@ if (process.argv.includes('--live')) {
   const all = [...g.rows.map(toRec('G080')), ...l.rows.map(toRec('ลำพูน'))];
   const live = buildReportWorkbook(all, [...new Set(all.map(r => r.province))]);
   const totals = Object.fromEntries(live.worksheets.map(w => [w.name, grandOf(w, w.name.includes('ทะเบียน') ? 'G' : 'F').total]));
-  eq(totals, { 'G080 แยกจังหวัด': g.totalQty, 'G080 ตามทะเบียนรถ': g.totalQty, 'ลำพูน แยกจังหวัด': l.totalQty }, 'Export จริง 19 ธ.ค.: ยอดแต่ละชีทตรงกับที่ดึงมา');
+  eq(totals, { 'G080 แยกจังหวัด': g.totalQty, 'G080 ตามทะเบียนรถ': g.totalQty, 'ลำพูน แยกจังหวัด': l.totalQty, 'ลำพูน ตามทะเบียนรถ': l.totalQty }, 'Export จริง 19 ธ.ค.: ยอดแต่ละชีทตรงกับที่ดึงมา');
   console.log('  Export 19 ธ.ค.:', totals);
 }
 
